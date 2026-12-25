@@ -2,10 +2,19 @@ package app.phonakbridge
 
 import app.phonakbridge.Protocol as P
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /** Expected values come from tools/protocol.py and the 2026-10-09 myPhonak capture. */
 class ProtocolTest {
+    @Test
+    fun automaticDoesNotNeedCounter() {
+        assertEquals(
+            P.programWrites(0, 9, true).map { batch -> batch.map { it.toHex() } },
+            P.programWrites(0, null, true).map { batch -> batch.map { it.toHex() } },
+        )
+        assertThrows(IllegalArgumentException::class.java) { P.programWrites(0x1C, null, true) }
+    }
     private fun hexes(frames: List<ByteArray>) = frames.map { it.toHex().replace(" ", "") }
 
     private fun reads(n: Int) = (0 until n).map { byteArrayOf(P.OP_READ.toByte(), it.toByte()) + P.readPayload(0xAE) }

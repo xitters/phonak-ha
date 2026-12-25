@@ -89,12 +89,22 @@ class AidConnection(
     private var idleClose: Job? = null
 
     @SuppressLint("MissingPermission")
-    suspend fun <T> use(block: suspend (AidSession) -> T): T = lock.withLock {
+    suspend fun <T> use(fresh: Boolean = false, block: suspend (AidSession) -> T): T = lock.withLock {
         idleClose?.cancel()
+        if (fresh && session?.isTerra == true) {
+            close()
+            // The aids may refuse a new session immediately after the old one closes.
+            delay(1200)
+        }
+        val reused = session?.alive == true
         try {
             val current = session?.takeIf { it.alive } ?: open()
             block(current)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            close()
+            throw e
         } catch (e: Exception) {
+            BridgeLog.add("$side: ${if (reused) "reused" else "new"} session failed: ${e.message}")
             close()
             throw if (e is AidException) e else AidException(e.message ?: e.toString(), e)
         } finally {
@@ -193,30 +203,66 @@ class Bridge(private val context: Context, private val scope: CoroutineScope) {
         CycleResult(report, results)
     }
 
-    /** Returns the aid's report and an error (or null) per command id. */
+    /** Verify program and mute separately on each aid; reconnect once on failure. */
+    private fun matches(command: Command, values: JSONObject): Boolean = when (command.action) {
+        "program" -> values.has("program") && values.optInt("program", -1) == (command.value as? Number)?.toInt()
+        "mute" -> values.has("muted") && values.optBoolean("muted") == command.value
+        else -> true
+    }
+
     private suspend fun runSide(aid: AidConnection, commands: List<Command>): Pair<JSONObject, Map<String, String?>> {
         val results = mutableMapOf<String, String?>()
-        return try {
-            val values = aid.use { session ->
-                for (command in commands) {
-                    results[command.id] = try {
-                        session.run(command)
-                        null
-                    } catch (e: AidException) {
-                        "${aid.side}: ${e.message}"
+        var latest: JSONObject? = null
+        for (command in commands) {
+            var failure: String? = null
+            for (attempt in 0..1) {
+                var phase = "connect"
+                try {
+                    if (attempt > 0) {
+                        BridgeLog.add("${aid.side}: retrying ${command.action}")
+                        delay(1200)
                     }
+                    latest = aid.use(fresh = command.action in setOf("program", "mute") && attempt == 0) { session ->
+                        // A write may have succeeded before the link dropped. Read before repeating it.
+                        phase = "read before retry"
+                        val before = if (attempt > 0 && command.action in setOf("program", "mute")) session.readAll() else null
+                        if (before != null && matches(command, before)) before else {
+                            phase = "write"
+                            session.run(command)
+                            phase = "read after write"
+                            session.readAll()
+                        }
+                    }
+                    phase = "verify"
+                    if (!matches(command, latest!!)) {
+                        val key = if (command.action == "mute") "muted" else "program"
+                        throw AidException("Readback mismatch: expected ${command.value}, got ${latest!!.opt(key)}")
+                    }
+                    failure = null
+                    break
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: AidException) {
+                    failure = "${aid.side}: ${e.message ?: "unknown error"}"
+                    BridgeLog.add("${aid.side}: ${command.action} attempt ${attempt + 1} failed at $phase: ${e.message}")
+                    // Close the possibly stale GATT session before the next attempt.
+                    aid.close()
                 }
-                session.readAll()
             }
-            BridgeLog.add("${aid.side}: battery ${values.opt("battery")}%, program ${values.opt("program")}, " +
-                "volume ${values.opt("volume")}")
-            values to results
-        } catch (e: AidException) {
-            val message = e.message ?: "unknown error"
-            BridgeLog.add("${aid.side}: $message")
-            // Commands that ran before the failure keep their result.
-            for (command in commands) if (command.id !in results) results[command.id] = "${aid.side}: $message"
-            JSONObject().put("error", message) to results
+            results[command.id] = failure
+            if (failure != null) BridgeLog.add(failure)
         }
+        if (commands.isEmpty() || latest == null || results.values.any { it != null }) {
+            try {
+                latest = aid.use { it.readAll() }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: AidException) {
+                val message = e.message ?: "unknown error"
+                BridgeLog.add("${aid.side}: $message")
+                return JSONObject().put("error", message) to results
+            }
+        }
+        return (latest ?: JSONObject()) to results
     }
 }

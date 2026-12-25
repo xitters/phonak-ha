@@ -66,6 +66,7 @@ class AidSession(private val link: GattLink, private val scope: CoroutineScope) 
     lateinit var identity: P.Identity
         private set
     private var terra = false
+    val isTerra: Boolean get() = terra
 
     /**
      * Android hands every app on the link the aid's notifications. When myPhonak
@@ -292,10 +293,14 @@ class AidSession(private val link: GattLink, private val scope: CoroutineScope) 
                 val program = (command.value as? Number)?.toInt() ?: throw AidException("No program given")
                 if (terra && program !in setOf(0x00, 0x1C, 0x1D, 0x1E, 0x1F, 0x20))
                     throw AidException("Program is not verified for Terra+")
+                if (program == P.PROGRAM_AUTOMATIC) {
+                    for (batch in P.programWrites(program, null, terra)) write(batch)
+                    return
+                }
                 val counterParams = if (terra) P.u16(0x6F) + P.u16(0x70) else P.readPayload(P.PARAM_CHANGE_COUNTER)
                 val (counterReply) = request(listOf(P.OP_READ to counterParams))
                 if (terra && (counterReply.first != P.STATUS_OK || counterReply.second.size < 2))
-                    throw AidException("Could not read Terra change counter")
+                    throw AidException("Could not read Terra change counter: status ${counterReply.first}, bytes ${counterReply.second.size}")
                 val counter = if (counterReply.first == P.STATUS_OK && counterReply.second.size >= 2)
                     P.le16(counterReply.second, 0) else 0
                 for (batch in P.programWrites(program, counter, terra)) write(batch)

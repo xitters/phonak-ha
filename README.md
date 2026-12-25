@@ -30,6 +30,19 @@ hearing aids ⇄ (Bluetooth LE, Sonova protocol) ⇄ Phonak Bridge on the phone 
 - It works wherever the phone is, as long as the phone can reach Home Assistant
   (use your external URL, e.g. Nabu Casa, for outside your home network).
 
+### Experimental Terra+ session handling
+
+On the Terra+ RIC-312, reused sessions sometimes rejected program and mute
+writes (status 1). This branch closes the existing session, waits 1.2 s, and
+opens a fresh session before a program or mute change. The bridge verifies
+the reported value per aid and retries failures once. Automatic does not
+require a change-counter read. Other programs still use the real counter.
+Other models have not been tested with this change.
+
+The check-in interval is configurable in the Android app. A 5 s interval
+reduced the wait for commands in this setup; it increases webhook traffic.
+The default remains 30 s and the periodic hearing-aid read interval is separate.
+
 Home Assistant's own Bluetooth isn't used: the aids only advertise rarely while
 the phone is connected, and Home Assistant can't resolve their private
 addresses reliably.
