@@ -203,7 +203,11 @@ class Bridge(private val context: Context, private val scope: CoroutineScope) {
     private suspend fun runSide(aid: AidConnection, commands: List<Command>): Pair<JSONObject, Map<String, String?>> {
         val hadSession = aid.hasLiveSession
         val profile = try {
-            aid.use { it.profile }
+            retrySessionOpen(
+                onRetry = { BridgeLog.add(aid.side + ": retrying session open (" + it.message + ")") },
+            ) {
+                aid.use { it.profile }
+            }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: AidException) {
