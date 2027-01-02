@@ -36,29 +36,34 @@ import org.json.JSONObject
 class BridgeService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var loop: Job? = null
-    private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForeground(NOTIFICATION_ID, notification("Starting"),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
-        if (wakeLock == null) {
-            // Without it the check-ins stop while the screen is off.
-            wakeLock = getSystemService(PowerManager::class.java)
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhonakBridge:loop")
-                .apply { acquire() }
-        }
         if (loop?.isActive != true) loop = scope.launch { run() }
         return START_STICKY
     }
 
     override fun onDestroy() {
         scope.cancel()
-        wakeLock?.release()
-        wakeLock = null
         BridgeLog.add("Stopped")
         super.onDestroy()
+    }
+
+    /** Keep the CPU awake only while doing Bluetooth/HTTP work. */
+    private suspend fun <T> withWorkWakeLock(block: suspend () -> T): T {
+        val lock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhonakBridge:work")
+        lock.setReferenceCounted(false)
+        // Bound the lock even if an operation stalls unexpectedly.
+        lock.acquire(120_000L)
+        return try {
+            block()
+        } finally {
+            if (lock.isHeld) lock.release()
+        }
     }
 
     private suspend fun run() {
@@ -71,29 +76,31 @@ class BridgeService : Service() {
         try {
             while (scope.isActive) {
                 val settings = Settings.load(this)
-                val now = SystemClock.elapsedRealtime()
-                if (commands.isNotEmpty() || lastRead == 0L || now - lastRead >= settings.readSeconds * 1000L) {
-                    val result = bridge.cycle(settings, commands)
-                    unsentAids = result.aids
-                    for (i in 0 until result.results.length()) unsentResults.put(result.results.get(i))
-                    lastRead = SystemClock.elapsedRealtime()
-                    commands = emptyList()
-                }
+                withWorkWakeLock {
+                    val now = SystemClock.elapsedRealtime()
+                    if (commands.isNotEmpty() || lastRead == 0L || now - lastRead >= settings.readSeconds * 1000L) {
+                        val result = bridge.cycle(settings, commands)
+                        unsentAids = result.aids
+                        for (i in 0 until result.results.length()) unsentResults.put(result.results.get(i))
+                        lastRead = SystemClock.elapsedRealtime()
+                        commands = emptyList()
+                    }
 
-                val report = JSONObject().put("app_version", BuildConfig.VERSION_NAME)
-                unsentAids?.let { report.put("aids", it) }
-                if (unsentResults.length() > 0) report.put("results", unsentResults)
-                try {
-                    val reply = post(settings.webhookUrl, report)
-                    unsentAids = null
-                    while (unsentResults.length() > 0) unsentResults.remove(0)
-                    val list = reply.optJSONArray("commands") ?: JSONArray()
-                    commands = (0 until list.length()).map { Command.fromJson(list.getJSONObject(it)) }
-                    if (commands.isNotEmpty()) BridgeLog.add("Home Assistant sent ${commands.joinToString { it.action }}")
-                    updateNotification("Checked in ${java.text.DateFormat.getTimeInstance().format(java.util.Date())}")
-                } catch (e: IOException) {
-                    BridgeLog.add("Home Assistant: ${e.message}")
-                    updateNotification("Can't reach Home Assistant")
+                    val report = JSONObject().put("app_version", BuildConfig.VERSION_NAME)
+                    unsentAids?.let { report.put("aids", it) }
+                    if (unsentResults.length() > 0) report.put("results", unsentResults)
+                    try {
+                        val reply = post(settings.webhookUrl, report)
+                        unsentAids = null
+                        while (unsentResults.length() > 0) unsentResults.remove(0)
+                        val list = reply.optJSONArray("commands") ?: JSONArray()
+                        commands = (0 until list.length()).map { Command.fromJson(list.getJSONObject(it)) }
+                        if (commands.isNotEmpty()) BridgeLog.add("Home Assistant sent ${commands.joinToString { it.action }}")
+                        updateNotification("Checked in ${java.text.DateFormat.getTimeInstance().format(java.util.Date())}")
+                    } catch (e: IOException) {
+                        BridgeLog.add("Home Assistant: ${e.message}")
+                        updateNotification("Can't reach Home Assistant")
+                    }
                 }
                 // Run the changes right away; otherwise wait for the next check-in.
                 if (commands.isEmpty()) delay(settings.checkInSeconds * 1000L)
